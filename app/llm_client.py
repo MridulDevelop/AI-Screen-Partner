@@ -6,7 +6,7 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +14,7 @@ from typing import Any
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from google.genai.errors import ServerError
 from pydantic import ValidationError
 
 from .schemas import SceneTurnResponse
@@ -29,6 +30,9 @@ SYSTEM_INSTRUCTION = (
     "Respond strictly as valid JSON matching the SceneTurnResponse schema."
 )
 MAX_JSON_RETRIES = 1
+DEFAULT_MAX_SERVER_RETRIES = 3
+DEFAULT_BACKOFF_BASE_SECONDS = 1.0
+_UNSET: Any = object()
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,10 @@ class LLMClient:
         client: genai.Client | Any | None = None,
         model: str = DEFAULT_MODEL,
         system_instruction: str = SYSTEM_INSTRUCTION,
+        fallback_model: str | None = _UNSET,
+        max_server_retries: int = DEFAULT_MAX_SERVER_RETRIES,
+        backoff_base_seconds: float = DEFAULT_BACKOFF_BASE_SECONDS,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         if client is None:
             api_key = os.getenv("GEMINI_API_KEY")
@@ -73,16 +81,92 @@ class LLMClient:
                     "GEMINI_API_KEY is not set. Add it to .env or your environment."
                 )
             client = genai.Client(api_key=api_key)
+        if max_server_retries < 0:
+            raise ValueError("max_server_retries must be >= 0")
+        if backoff_base_seconds < 0:
+            raise ValueError("backoff_base_seconds must be >= 0")
+
+        raw_fallback = (
+            os.getenv("GEMINI_FALLBACK_MODEL")
+            if fallback_model is _UNSET
+            else fallback_model
+        )
+        cleaned_fallback = (raw_fallback or "").strip() or None
+        if cleaned_fallback == model:
+            cleaned_fallback = None
+
         self.client = client
         self.model = model
+        self.fallback_model = cleaned_fallback
         self.system_instruction = system_instruction
+        self.max_server_retries = max_server_retries
+        self.backoff_base_seconds = backoff_base_seconds
+        self.sleep_fn = sleep_fn
 
-    def generate_turn(
+    def _call_with_server_retries(
         self,
+        *,
+        model: str,
+        contents: str,
+        config: types.GenerateContentConfig,
+        temperature: float,
+    ) -> tuple[Any, float]:
+        """Call generate_content with exponential backoff on google.genai ServerError."""
+        max_attempts = 1 + self.max_server_retries
+        total_elapsed_ms = 0.0
+
+        for attempt in range(1, max_attempts + 1):
+            started = time.perf_counter()
+            try:
+                response = self.client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=config,
+                )
+                total_elapsed_ms += (time.perf_counter() - started) * 1000.0
+                return response, total_elapsed_ms
+            except ServerError as exc:
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                total_elapsed_ms += elapsed_ms
+                code = getattr(exc, "code", None)
+                if attempt >= max_attempts:
+                    logger.error(
+                        "LLM server error exhausted retries | model=%s temp=%.2f "
+                        "status=%s attempt=%d/%d latency_ms=%.1f error=%s",
+                        model,
+                        temperature,
+                        code,
+                        attempt,
+                        max_attempts,
+                        elapsed_ms,
+                        exc,
+                    )
+                    raise
+                delay = self.backoff_base_seconds * (2 ** (attempt - 1))
+                logger.warning(
+                    "LLM server error; retrying | model=%s temp=%.2f status=%s "
+                    "attempt=%d/%d backoff_s=%.1f latency_ms=%.1f error=%s",
+                    model,
+                    temperature,
+                    code,
+                    attempt,
+                    max_attempts,
+                    delay,
+                    elapsed_ms,
+                    exc,
+                )
+                self.sleep_fn(delay)
+
+        raise RuntimeError("Unreachable server retry loop exit.")
+
+    def _generate_turn_with_model(
+        self,
+        *,
+        model: str,
         prompt: str,
-        temperature: float = 0.0,
+        temperature: float,
     ) -> LLMCallResult:
-        """Generate a validated SceneTurnResponse with at most one JSON repair retry."""
+        """Generate a validated SceneTurnResponse for one model with one JSON retry."""
         active_prompt = prompt
         total_latency_ms = 0.0
         max_attempts = 1 + MAX_JSON_RETRIES
@@ -95,13 +179,12 @@ class LLMClient:
                 response_json_schema=SceneTurnResponse.model_json_schema(),
             )
 
-            started = time.perf_counter()
-            response = self.client.models.generate_content(
-                model=self.model,
+            response, elapsed_ms = self._call_with_server_retries(
+                model=model,
                 contents=active_prompt,
                 config=config,
+                temperature=temperature,
             )
-            elapsed_ms = (time.perf_counter() - started) * 1000.0
             total_latency_ms += elapsed_ms
 
             prompt_tokens, completion_tokens, total_tokens = _extract_tokens(response)
@@ -116,7 +199,7 @@ class LLMClient:
                     "LLM JSON validation failed | model=%s temp=%.2f attempt=%d/%d "
                     "latency_ms=%.1f prompt_tokens=%s completion_tokens=%s "
                     "total_tokens=%s error=%s",
-                    self.model,
+                    model,
                     temperature,
                     attempt,
                     max_attempts,
@@ -140,7 +223,7 @@ class LLMClient:
             logger.info(
                 "LLM call succeeded | model=%s temp=%.2f attempt=%d/%d "
                 "latency_ms=%.1f prompt_tokens=%s completion_tokens=%s total_tokens=%s",
-                self.model,
+                model,
                 temperature,
                 attempt,
                 max_attempts,
@@ -151,7 +234,7 @@ class LLMClient:
             )
             return LLMCallResult(
                 parsed=parsed,
-                model=self.model,
+                model=model,
                 temperature=temperature,
                 attempts=attempt,
                 latency_ms=total_latency_ms,
@@ -162,6 +245,38 @@ class LLMClient:
             )
 
         raise RuntimeError("Unreachable retry loop exit.")
+
+    def generate_turn(
+        self,
+        prompt: str,
+        temperature: float = 0.0,
+    ) -> LLMCallResult:
+        """Generate a validated SceneTurnResponse with ServerError retries and fallback."""
+        models_to_try = [self.model]
+        if self.fallback_model:
+            models_to_try.append(self.fallback_model)
+
+        for idx, model in enumerate(models_to_try):
+            try:
+                return self._generate_turn_with_model(
+                    model=model,
+                    prompt=prompt,
+                    temperature=temperature,
+                )
+            except ServerError as exc:
+                has_fallback = idx + 1 < len(models_to_try)
+                if not has_fallback:
+                    raise
+                logger.warning(
+                    "Primary model failed with ServerError; falling back | "
+                    "primary=%s fallback=%s status=%s error=%s",
+                    model,
+                    models_to_try[idx + 1],
+                    getattr(exc, "code", None),
+                    exc,
+                )
+
+        raise RuntimeError("Unreachable model fallback exit.")
 
     def temperature_sweep(
         self,

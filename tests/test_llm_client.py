@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from google.genai.errors import ServerError
 from pydantic import ValidationError
 
 from app.llm_client import DEFAULT_TEMPERATURES, LLMClient
+
+
+def _server_error(code: int = 503, message: str = "overloaded") -> ServerError:
+    status = "UNAVAILABLE" if code == 503 else "DEADLINE_EXCEEDED"
+    return ServerError(code, {"error": {"code": code, "message": message, "status": status}})
 
 
 def _fake_response(
@@ -28,7 +36,7 @@ def _fake_response(
 
 
 class _FakeModels:
-    def __init__(self, responses: list[SimpleNamespace]) -> None:
+    def __init__(self, responses: list[SimpleNamespace | BaseException]) -> None:
         self._responses = list(responses)
         self.calls: list[dict[str, object]] = []
 
@@ -36,11 +44,14 @@ class _FakeModels:
         self, model: str, contents: str, config: object
     ) -> SimpleNamespace:
         self.calls.append({"model": model, "contents": contents, "config": config})
-        return self._responses.pop(0)
+        item = self._responses.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
 
 
 class _FakeGenAIClient:
-    def __init__(self, responses: list[SimpleNamespace]) -> None:
+    def __init__(self, responses: list[SimpleNamespace | BaseException]) -> None:
         self.models = _FakeModels(responses)
 
 
@@ -129,6 +140,88 @@ class TestLLMClient(unittest.TestCase):
         self.assertEqual([r.temperature for r in results], [0.0, 0.7])
         temps = [getattr(call["config"], "temperature") for call in fake.models.calls]
         self.assertEqual(temps, [0.0, 0.7])
+
+    def test_server_error_retries_three_times_with_exponential_backoff(self) -> None:
+        sleeps: list[float] = []
+        fake = _FakeGenAIClient(
+            [
+                _server_error(503),
+                _server_error(504, "gateway timeout"),
+                _server_error(503),
+                _fake_response(VALID_TURN_JSON),
+            ]
+        )
+        client = LLMClient(
+            client=fake,
+            model="gemini-primary",
+            fallback_model=None,
+            sleep_fn=sleeps.append,
+        )
+
+        with self.assertLogs("app.llm_client", level="WARNING"):
+            result = client.generate_turn("Prompt", temperature=0.0)
+
+        self.assertEqual(result.model, "gemini-primary")
+        self.assertEqual(sleeps, [1.0, 2.0, 4.0])
+        self.assertEqual(len(fake.models.calls), 4)
+
+    def test_server_error_exhausted_falls_back_to_env_model(self) -> None:
+        sleeps: list[float] = []
+        fake = _FakeGenAIClient(
+            [
+                _server_error(503),
+                _server_error(503),
+                _server_error(504, "timeout"),
+                _server_error(503),
+                _fake_response(VALID_TURN_JSON),
+            ]
+        )
+        with patch.dict(os.environ, {"GEMINI_FALLBACK_MODEL": "gemini-fallback"}):
+            client = LLMClient(
+                client=fake,
+                model="gemini-primary",
+                sleep_fn=sleeps.append,
+            )
+
+        with self.assertLogs("app.llm_client", level="WARNING"):
+            result = client.generate_turn("Prompt", temperature=0.7)
+
+        self.assertEqual(result.model, "gemini-fallback")
+        self.assertEqual(sleeps, [1.0, 2.0, 4.0])
+        self.assertEqual(
+            [call["model"] for call in fake.models.calls],
+            [
+                "gemini-primary",
+                "gemini-primary",
+                "gemini-primary",
+                "gemini-primary",
+                "gemini-fallback",
+            ],
+        )
+
+    def test_server_error_raises_after_retries_when_no_fallback(self) -> None:
+        sleeps: list[float] = []
+        fake = _FakeGenAIClient(
+            [
+                _server_error(503),
+                _server_error(503),
+                _server_error(504, "timeout"),
+                _server_error(503),
+            ]
+        )
+        client = LLMClient(
+            client=fake,
+            model="gemini-primary",
+            fallback_model=None,
+            sleep_fn=sleeps.append,
+        )
+
+        with self.assertLogs("app.llm_client", level="WARNING"):
+            with self.assertRaises(ServerError):
+                client.generate_turn("Prompt", temperature=0.0)
+
+        self.assertEqual(sleeps, [1.0, 2.0, 4.0])
+        self.assertEqual(len(fake.models.calls), 4)
 
 
 if __name__ == "__main__":
