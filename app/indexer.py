@@ -33,8 +33,10 @@ def _format_beat_document(beat: Beat) -> str:
 def _beat_metadata(scene_id: str, beat: Beat) -> dict[str, str | int]:
     return {
         "scene_id": scene_id,
+        "script_id": scene_id,
         "beat_number": int(beat.beat_number),
         "speaker": beat.speaker,
+        "character": beat.speaker,
         "objective": beat.objective,
         "emotion": beat.emotion,
         "stage_direction": beat.stage_direction or "",
