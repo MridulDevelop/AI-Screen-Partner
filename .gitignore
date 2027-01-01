@@ -5,11 +5,12 @@
 .env
 .env.*
 
-# Local ChromaDB data
+# Local ChromaDB and SQLite session data
 chroma_db/
 chroma_data/
 .chroma/
 *.sqlite3
+data/*.db
 
 # Python artifacts
 __pycache__/

@@ -68,7 +68,11 @@ class TestRehearsalAPI(unittest.TestCase):
                 collection_name="test_api_flow",
                 encoder=_deterministic_encoder,
             ) as indexer:
-                app = create_app(indexer=indexer, llm_client=mock_llm)
+                app = create_app(
+                    indexer=indexer,
+                    llm_client=mock_llm,
+                    session_db_path=Path(tmp_dir) / "sessions.db",
+                )
                 with TestClient(app) as client:
                     # 1. Reject non-.txt upload
                     bad_up = client.post(
@@ -184,7 +188,11 @@ class TestRehearsalAPI(unittest.TestCase):
                 collection_name="test_api_opening",
                 encoder=_deterministic_encoder,
             ) as indexer:
-                app = create_app(indexer=indexer, llm_client=mock_llm)
+                app = create_app(
+                    indexer=indexer,
+                    llm_client=mock_llm,
+                    session_db_path=Path(tmp_dir) / "sessions.db",
+                )
                 with TestClient(app) as client:
                     script_id = client.post(
                         "/upload",
@@ -215,7 +223,11 @@ class TestRehearsalAPI(unittest.TestCase):
                 collection_name="test_api_503",
                 encoder=_deterministic_encoder,
             ) as indexer:
-                app = create_app(indexer=indexer, llm_client=mock_llm)
+                app = create_app(
+                    indexer=indexer,
+                    llm_client=mock_llm,
+                    session_db_path=Path(tmp_dir) / "sessions.db",
+                )
                 with TestClient(app) as client:
                     script_id = client.post(
                         "/upload",
@@ -233,9 +245,13 @@ class TestRehearsalAPI(unittest.TestCase):
                         )
                     self.assertEqual(res.status_code, 503)
 
-                    session = app.state.sessions[session_id]
-                    self.assertEqual(session.current_beat_index, 0)
-                    self.assertEqual(session.turns, [])
+                    stored = app.state.session_store.get_session(session_id)
+                    self.assertIsNotNone(stored)
+                    assert stored is not None
+                    self.assertEqual(stored.current_beat_index, 0)
+                    self.assertEqual(len(stored.turns), 1)
+                    self.assertIsNotNone(stored.turns[0].error)
+                    self.assertIsNone(stored.turns[0].partner_reply)
 
     def test_turn_on_final_user_line_completes_scene_without_llm_call(self) -> None:
         short_script = b"ALICE: Ready?\nBOB: Always.\nALICE: Let us go.\n"
@@ -264,7 +280,11 @@ class TestRehearsalAPI(unittest.TestCase):
                 collection_name="test_api_complete",
                 encoder=_deterministic_encoder,
             ) as indexer:
-                app = create_app(indexer=indexer, llm_client=mock_llm)
+                app = create_app(
+                    indexer=indexer,
+                    llm_client=mock_llm,
+                    session_db_path=Path(tmp_dir) / "sessions.db",
+                )
                 with TestClient(app) as client:
                     script_id = client.post(
                         "/upload",

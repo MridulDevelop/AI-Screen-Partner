@@ -1,10 +1,11 @@
-"""FastAPI Phase 1 API wiring ingest, indexer, line checker, LLMClient, and schemas."""
+"""FastAPI API wiring ingest, Chroma indexer, SQLite session store, line checker, and LLMClient."""
 
 from __future__ import annotations
 
 import logging
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -18,6 +19,7 @@ from .line_checker import DEFAULT_THRESHOLD, LineCheckResult, check_line
 from .llm_client import LLMClient
 from .rehearsal import DEFAULT_SCENE_ID, DEFAULT_TEMPERATURE, _infer_characters, build_partner_prompt
 from .schemas import Beat, RehearsalSession, SceneTurnResponse
+from .session_store import SessionStatus, SessionStore, StoredSession, TurnHistoryEntry
 
 logger = logging.getLogger(__name__)
 
@@ -170,14 +172,35 @@ def _unique_speakers(beats: list[Beat]) -> list[str]:
     return speakers
 
 
+def _to_rehearsal_session(stored: StoredSession, beats: list[Beat]) -> RehearsalSession:
+    partner_turns = [
+        SceneTurnResponse.model_validate(entry.partner_reply)
+        for entry in stored.turns
+        if entry.partner_reply is not None
+    ]
+    return RehearsalSession(
+        session_id=stored.session_id,
+        scene_title=stored.scene_title,
+        user_character=stored.user_character,
+        partner_character=stored.partner_character,
+        beats=beats,
+        turns=partner_turns,
+        current_beat_index=stored.current_beat_index,
+        created_at=datetime.fromisoformat(stored.created_at),
+    )
+
+
 def create_app(
     *,
     indexer: SceneIndexer | None = None,
     llm_client: LLMClient | Any | None = None,
+    session_store: SessionStore | None = None,
     persist_dir: Path = DEFAULT_PERSIST_DIR,
+    session_db_path: str | Path | None = None,
 ) -> FastAPI:
-    """Create the FastAPI app with optional injected indexer and LLM client."""
+    """Create the FastAPI app with optional injected indexer, LLM client, and session store."""
     owns_indexer = indexer is None
+    owns_session_store = session_store is None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -186,23 +209,32 @@ def create_app(
         if owns_indexer and active_indexer is not None:
             active_indexer.close()
             app.state.indexer = None
+        active_store = getattr(app.state, "session_store", None)
+        if owns_session_store and active_store is not None:
+            active_store.close()
+            app.state.session_store = None
 
     app = FastAPI(
         title="AI Scene Partner API",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     app.state.indexer = indexer
     app.state.llm_client = llm_client
+    app.state.session_store = session_store
     app.state.persist_dir = persist_dir
-    app.state.scripts: dict[str, dict[str, Any]] = {}
-    app.state.sessions: dict[str, RehearsalSession] = {}
-    app.state.session_meta: dict[str, dict[str, Any]] = {}
+    app.state.session_db_path = session_db_path
+    app.state.script_titles: dict[str, str] = {}
 
     def get_indexer() -> SceneIndexer:
         if app.state.indexer is None:
             app.state.indexer = SceneIndexer(persist_dir=app.state.persist_dir)
         return app.state.indexer
+
+    def get_session_store() -> SessionStore:
+        if app.state.session_store is None:
+            app.state.session_store = SessionStore(db_path=app.state.session_db_path)
+        return app.state.session_store
 
     def get_llm_client() -> LLMClient | Any:
         if app.state.llm_client is None:
@@ -211,6 +243,18 @@ def create_app(
             except RuntimeError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
         return app.state.llm_client
+
+    def require_script_beats(script_id: str) -> list[Beat]:
+        beats = get_indexer().get_script_beats(script_id)
+        if not beats:
+            raise HTTPException(status_code=404, detail=f"Script not found: {script_id}")
+        return beats
+
+    def require_session(session_id: str) -> StoredSession:
+        stored = get_session_store().get_session(session_id)
+        if stored is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+        return stored
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -240,11 +284,7 @@ def create_app(
         script_id = f"script-{uuid.uuid4().hex[:8]}"
         characters = _unique_speakers(beats)
         get_indexer().ingest_beats(beats, scene_id=script_id)
-        app.state.scripts[script_id] = {
-            "title": Path(filename).stem,
-            "beats": beats,
-            "characters": characters,
-        }
+        app.state.script_titles[script_id] = Path(filename).stem
         return UploadScriptResponse(
             script_id=script_id,
             characters=characters,
@@ -253,28 +293,19 @@ def create_app(
 
     @app.post("/session", response_model=SessionStartResponse, status_code=201)
     def start_session(payload: SessionStartRequest) -> SessionStartResponse:
-        script_entry = app.state.scripts.get(payload.script_id)
-        if script_entry is None:
-            raise HTTPException(
-                status_code=404, detail=f"Script not found: {payload.script_id}"
-            )
+        beats = require_script_beats(payload.script_id)
+        scene_title = app.state.script_titles.get(payload.script_id, payload.script_id)
 
-        beats: list[Beat] = script_entry["beats"]
         try:
             user_char, partner_char = _infer_characters(beats, payload.user_character)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        session = RehearsalSession(
-            session_id=f"sess-{uuid.uuid4().hex[:8]}",
-            scene_title=script_entry["title"],
-            user_character=user_char,
-            partner_character=partner_char,
-            beats=beats,
-            current_beat_index=0,
-        )
-
         opening_turn: SceneTurnResponse | None = None
+        initial_turns: list[TurnHistoryEntry] = []
+        current_beat_index = 0
+        status: SessionStatus = "active"
+
         if beats[0].speaker != user_char:
             past_hits = get_indexer().retrieve_past_beats(
                 query=beats[0].text,
@@ -283,7 +314,7 @@ def create_app(
                 n_results=5,
             )
             prompt = build_partner_prompt(
-                scene_title=session.scene_title,
+                scene_title=scene_title,
                 user_character=user_char,
                 partner_character=partner_char,
                 current_beat=beats[0],
@@ -305,54 +336,75 @@ def create_app(
                 ) from exc
 
             opening_turn = llm_result.parsed
-            session.turns.append(opening_turn)
-            session.current_beat_index = 1
+            initial_turns.append(
+                TurnHistoryEntry(
+                    beat_number=beats[0].beat_number,
+                    partner_reply=opening_turn.model_dump(),
+                )
+            )
+            current_beat_index = 1
+            if current_beat_index >= len(beats):
+                status = "completed"
 
-        app.state.sessions[session.session_id] = session
-        app.state.session_meta[session.session_id] = {
-            "scene_id": payload.script_id,
-            "threshold": payload.threshold,
-            "temperature": payload.temperature,
-            "last_user_line": None,
-        }
+        stored = get_session_store().create_session(
+            session_id=f"sess-{uuid.uuid4().hex[:8]}",
+            script_id=payload.script_id,
+            scene_title=scene_title,
+            user_character=user_char,
+            partner_character=partner_char,
+            threshold=payload.threshold,
+            temperature=payload.temperature,
+            current_beat_index=current_beat_index,
+            status=status,
+            turns=initial_turns,
+        )
         return SessionStartResponse(
-            session_id=session.session_id,
-            current_beat_index=session.current_beat_index,
+            session_id=stored.session_id,
+            current_beat_index=stored.current_beat_index,
             opening_partner_turn=opening_turn,
         )
 
     @app.post("/turn", response_model=SimpleTurnResponse)
     def submit_turn(payload: SimpleTurnRequest) -> SimpleTurnResponse:
-        session = app.state.sessions.get(payload.session_id)
-        if session is None:
-            raise HTTPException(
-                status_code=404, detail=f"Session not found: {payload.session_id}"
-            )
-        if session.current_beat_index >= len(session.beats):
+        stored = require_session(payload.session_id)
+        beats = require_script_beats(stored.script_id)
+        store = get_session_store()
+
+        if stored.current_beat_index >= len(beats):
             raise HTTPException(
                 status_code=409, detail="Rehearsal session is already complete."
             )
 
-        meta = app.state.session_meta[payload.session_id]
-        script_id: str = meta["scene_id"]
-        original_index = session.current_beat_index
-        user_beat = session.beats[original_index]
+        original_index = stored.current_beat_index
+        user_beat = beats[original_index]
 
-        if user_beat.speaker != session.user_character:
+        if user_beat.speaker != stored.user_character:
             raise HTTPException(
                 status_code=409,
                 detail=(
                     f"Expected partner turn ({user_beat.speaker}) at "
-                    f"beat_index={original_index}, not user ({session.user_character})."
+                    f"beat_index={original_index}, not user ({stored.user_character})."
                 ),
             )
 
         check = check_line(
             user_beat.text,
             payload.user_line,
-            threshold=meta["threshold"],
+            threshold=stored.threshold,
         )
         if not check.passed:
+            store.append_turn(
+                stored.session_id,
+                TurnHistoryEntry(
+                    beat_number=user_beat.beat_number,
+                    user_line=payload.user_line,
+                    passed=False,
+                    accuracy=check.similarity,
+                    missed=check.missed_words,
+                    extra=check.extra_words,
+                    diff=check.diff,
+                ),
+            )
             return SimpleTurnResponse(
                 verdict="FAIL",
                 passed=False,
@@ -360,13 +412,26 @@ def create_app(
                 missed=check.missed_words,
                 extra=check.extra_words,
                 diff=check.diff,
-                current_beat_index=session.current_beat_index,
+                current_beat_index=original_index,
             )
 
         partner_index = original_index + 1
-        if partner_index >= len(session.beats):
-            meta["last_user_line"] = payload.user_line
-            session.current_beat_index = partner_index
+        if partner_index >= len(beats):
+            updated = store.update_session(
+                stored.session_id,
+                current_beat_index=partner_index,
+                status="completed",
+                last_user_line=payload.user_line,
+                append_turn=TurnHistoryEntry(
+                    beat_number=user_beat.beat_number,
+                    user_line=payload.user_line,
+                    passed=True,
+                    accuracy=check.similarity,
+                    missed=check.missed_words,
+                    extra=check.extra_words,
+                    diff=check.diff,
+                ),
+            )
             return SimpleTurnResponse(
                 verdict="PASS",
                 passed=True,
@@ -374,35 +439,48 @@ def create_app(
                 missed=check.missed_words,
                 extra=check.extra_words,
                 diff=check.diff,
-                current_beat_index=session.current_beat_index,
+                current_beat_index=updated.current_beat_index,
                 scene_complete=True,
             )
 
-        partner_beat = session.beats[partner_index]
+        partner_beat = beats[partner_index]
         # Strictly filter ChromaDB by `script_id` and `beat_number < partner_beat.beat_number`.
         past_hits = get_indexer().retrieve_past_beats(
             query=payload.user_line,
             current_beat_index=partner_beat.beat_number,
-            scene_id=script_id,
+            scene_id=stored.script_id,
             n_results=5,
         )
         prompt = build_partner_prompt(
-            scene_title=session.scene_title,
-            user_character=session.user_character,
-            partner_character=session.partner_character,
+            scene_title=stored.scene_title,
+            user_character=stored.user_character,
+            partner_character=stored.partner_character,
             current_beat=partner_beat,
             past_hits=past_hits,
             last_user_line=payload.user_line,
         )
         client = get_llm_client()
         try:
-            llm_result = client.generate_turn(prompt, temperature=meta["temperature"])
+            llm_result = client.generate_turn(prompt, temperature=stored.temperature)
         except ServerError as exc:
             logger.error(
                 "POST /turn failed with ServerError | session=%s beat_index=%d error=%s",
                 payload.session_id,
                 original_index,
                 exc,
+            )
+            store.append_turn(
+                stored.session_id,
+                TurnHistoryEntry(
+                    beat_number=user_beat.beat_number,
+                    user_line=payload.user_line,
+                    passed=True,
+                    accuracy=check.similarity,
+                    missed=check.missed_words,
+                    extra=check.extra_words,
+                    diff=check.diff,
+                    error=f"ServerError: {exc}",
+                ),
             )
             raise HTTPException(
                 status_code=503,
@@ -411,6 +489,19 @@ def create_app(
                 ),
             ) from exc
         except (ValidationError, ValueError) as exc:
+            store.append_turn(
+                stored.session_id,
+                TurnHistoryEntry(
+                    beat_number=user_beat.beat_number,
+                    user_line=payload.user_line,
+                    passed=True,
+                    accuracy=check.similarity,
+                    missed=check.missed_words,
+                    extra=check.extra_words,
+                    diff=check.diff,
+                    error=f"ValidationError: {exc}",
+                ),
+            )
             raise HTTPException(
                 status_code=502,
                 detail=(
@@ -420,9 +511,24 @@ def create_app(
             ) from exc
 
         turn = llm_result.parsed
-        meta["last_user_line"] = payload.user_line
-        session.turns.append(turn)
-        session.current_beat_index = partner_index + 1
+        new_index = partner_index + 1
+        new_status: SessionStatus = "completed" if new_index >= len(beats) else "active"
+        updated = store.update_session(
+            stored.session_id,
+            current_beat_index=new_index,
+            status=new_status,
+            last_user_line=payload.user_line,
+            append_turn=TurnHistoryEntry(
+                beat_number=user_beat.beat_number,
+                user_line=payload.user_line,
+                passed=True,
+                accuracy=check.similarity,
+                missed=check.missed_words,
+                extra=check.extra_words,
+                diff=check.diff,
+                partner_reply=turn.model_dump(),
+            ),
+        )
         return SimpleTurnResponse(
             verdict="PASS",
             passed=True,
@@ -430,13 +536,13 @@ def create_app(
             missed=check.missed_words,
             extra=check.extra_words,
             diff=check.diff,
-            current_beat_index=session.current_beat_index,
+            current_beat_index=updated.current_beat_index,
             reply_line=turn.reply_line,
             emotion=turn.emotion,
             action_cue=turn.action_cue,
             coaching_note=turn.coaching_note,
             partner_turn=turn,
-            scene_complete=session.current_beat_index >= len(session.beats),
+            scene_complete=new_status == "completed",
         )
 
     @app.post("/scenes/ingest", response_model=IngestResponse)
@@ -472,76 +578,87 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         get_indexer().ingest_beats(beats, scene_id=payload.scene_id)
-        session = RehearsalSession(
+        scene_title = payload.scene_title or inferred_title
+        app.state.script_titles[payload.scene_id] = scene_title
+        stored = get_session_store().create_session(
             session_id=f"sess-{uuid.uuid4().hex[:8]}",
-            scene_title=payload.scene_title or inferred_title,
+            script_id=payload.scene_id,
+            scene_title=scene_title,
             user_character=user_char,
             partner_character=partner_char,
-            beats=beats,
+            threshold=payload.threshold,
+            temperature=payload.temperature,
             current_beat_index=0,
+            status="active",
         )
-        app.state.sessions[session.session_id] = session
-        app.state.session_meta[session.session_id] = {
-            "scene_id": payload.scene_id,
-            "threshold": payload.threshold,
-            "temperature": payload.temperature,
-            "last_user_line": None,
-        }
-        return session
+        return _to_rehearsal_session(stored, beats)
 
     @app.get("/sessions/{session_id}", response_model=RehearsalSession)
     def get_session(session_id: str) -> RehearsalSession:
-        session = app.state.sessions.get(session_id)
-        if session is None:
-            raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
-        return session
+        stored = require_session(session_id)
+        beats = require_script_beats(stored.script_id)
+        return _to_rehearsal_session(stored, beats)
 
     @app.post("/sessions/{session_id}/turn", response_model=TurnResponse)
     def advance_turn(session_id: str, payload: TurnRequest) -> TurnResponse:
-        session = app.state.sessions.get(session_id)
-        if session is None:
-            raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
-        if session.current_beat_index >= len(session.beats):
+        stored = require_session(session_id)
+        beats = require_script_beats(stored.script_id)
+        store = get_session_store()
+
+        if stored.current_beat_index >= len(beats):
             raise HTTPException(status_code=409, detail="Rehearsal session is already complete.")
 
-        meta = app.state.session_meta[session_id]
-        beat = session.beats[session.current_beat_index]
-
-        if beat.speaker == session.user_character:
+        beat = beats[stored.current_beat_index]
+        if beat.speaker == stored.user_character:
             if payload.spoken_line is None:
                 raise HTTPException(
                     status_code=400,
                     detail=f"spoken_line is required for {beat.speaker} (Beat #{beat.beat_number}).",
                 )
-            threshold = meta["threshold"] if payload.threshold is None else payload.threshold
+            threshold = stored.threshold if payload.threshold is None else payload.threshold
             check = check_line(beat.text, payload.spoken_line, threshold=threshold)
-            meta["last_user_line"] = payload.spoken_line
-            session.current_beat_index += 1
+            new_index = stored.current_beat_index + 1
+            new_status: SessionStatus = "completed" if new_index >= len(beats) else "active"
+            updated = store.update_session(
+                stored.session_id,
+                current_beat_index=new_index,
+                status=new_status,
+                last_user_line=payload.spoken_line,
+                append_turn=TurnHistoryEntry(
+                    beat_number=beat.beat_number,
+                    user_line=payload.spoken_line,
+                    passed=check.passed,
+                    accuracy=check.similarity,
+                    missed=check.missed_words,
+                    extra=check.extra_words,
+                    diff=check.diff,
+                ),
+            )
             return TurnResponse(
                 role="user",
                 beat_number=beat.beat_number,
-                session=session,
+                session=_to_rehearsal_session(updated, beats),
                 line_check=check,
             )
 
         # Partner turn: strictly enforce beat_number < current beat's beat_number.
-        last_user_line = meta["last_user_line"]
+        last_user_line = stored.last_user_line
         past_hits = get_indexer().retrieve_past_beats(
             query=last_user_line or beat.text,
             current_beat_index=beat.beat_number,
-            scene_id=meta["scene_id"],
+            scene_id=stored.script_id,
             n_results=payload.n_context,
         )
         prompt = build_partner_prompt(
-            scene_title=session.scene_title,
-            user_character=session.user_character,
-            partner_character=session.partner_character,
+            scene_title=stored.scene_title,
+            user_character=stored.user_character,
+            partner_character=stored.partner_character,
             current_beat=beat,
             past_hits=past_hits,
             last_user_line=last_user_line,
         )
         temperature = (
-            meta["temperature"] if payload.temperature is None else payload.temperature
+            stored.temperature if payload.temperature is None else payload.temperature
         )
         client = get_llm_client()
         try:
@@ -550,31 +667,54 @@ def create_app(
             logger.error(
                 "API partner turn failed at session=%s beat_index=%d: %s",
                 session_id,
-                session.current_beat_index,
+                stored.current_beat_index,
                 exc,
+            )
+            store.append_turn(
+                stored.session_id,
+                TurnHistoryEntry(
+                    beat_number=beat.beat_number,
+                    error=f"ServerError: {exc}",
+                ),
             )
             raise HTTPException(
                 status_code=503,
                 detail=(
-                    f"Partner model unavailable at beat_index={session.current_beat_index}: {exc}"
+                    f"Partner model unavailable at beat_index={stored.current_beat_index}: {exc}"
                 ),
             ) from exc
         except (ValidationError, ValueError) as exc:
+            store.append_turn(
+                stored.session_id,
+                TurnHistoryEntry(
+                    beat_number=beat.beat_number,
+                    error=f"ValidationError: {exc}",
+                ),
+            )
             raise HTTPException(
                 status_code=502,
                 detail=(
                     f"Partner model returned invalid JSON at "
-                    f"beat_index={session.current_beat_index}: {exc}"
+                    f"beat_index={stored.current_beat_index}: {exc}"
                 ),
             ) from exc
 
         turn = llm_result.parsed
-        session.turns.append(turn)
-        session.current_beat_index += 1
+        new_index = stored.current_beat_index + 1
+        new_status = "completed" if new_index >= len(beats) else "active"
+        updated = store.update_session(
+            stored.session_id,
+            current_beat_index=new_index,
+            status=new_status,
+            append_turn=TurnHistoryEntry(
+                beat_number=beat.beat_number,
+                partner_reply=turn.model_dump(),
+            ),
+        )
         return TurnResponse(
             role="partner",
             beat_number=beat.beat_number,
-            session=session,
+            session=_to_rehearsal_session(updated, beats),
             partner_turn=turn,
             model=llm_result.model,
             latency_ms=llm_result.latency_ms,

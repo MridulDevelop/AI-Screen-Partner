@@ -80,7 +80,11 @@ class TestFastAPIApp(unittest.TestCase):
                 collection_name="api_test",
                 encoder=_deterministic_encoder,
             ) as indexer:
-                app = create_app(indexer=indexer, llm_client=fake_llm)
+                app = create_app(
+                    indexer=indexer,
+                    llm_client=fake_llm,
+                    session_db_path=Path(tmp_dir) / "sessions.db",
+                )
                 with TestClient(app) as client:
                     # Health check
                     res = client.get("/health")
@@ -155,7 +159,11 @@ class TestFastAPIApp(unittest.TestCase):
                 collection_name="api_err_test",
                 encoder=_deterministic_encoder,
             ) as indexer:
-                app = create_app(indexer=indexer, llm_client=fake_llm)
+                app = create_app(
+                    indexer=indexer,
+                    llm_client=fake_llm,
+                    session_db_path=Path(tmp_dir) / "sessions.db",
+                )
                 with TestClient(app) as client:
                     sess_res = client.post(
                         "/sessions",
@@ -191,7 +199,11 @@ class TestFastAPIApp(unittest.TestCase):
                 collection_name="api_upload_test",
                 encoder=_deterministic_encoder,
             ) as indexer:
-                app = create_app(indexer=indexer, llm_client=fake_llm)
+                app = create_app(
+                    indexer=indexer,
+                    llm_client=fake_llm,
+                    session_db_path=Path(tmp_dir) / "sessions.db",
+                )
                 with TestClient(app) as client:
                     # Reject non-.txt uploads
                     bad = client.post(
@@ -232,7 +244,9 @@ class TestFastAPIApp(unittest.TestCase):
                     self.assertEqual(s_user.status_code, 201)
                     self.assertEqual(s_user.json()["current_beat_index"], 0)
                     self.assertIsNone(s_user.json()["opening_partner_turn"])
-                    self.assertIn(s_user.json()["session_id"], app.state.sessions)
+                    self.assertIsNotNone(
+                        app.state.session_store.get_session(s_user.json()["session_id"])
+                    )
 
                     # Start session where user is FRANCISCO (beat 0 belongs to AI -> opening turn)
                     s_ai = client.post(
@@ -251,7 +265,9 @@ class TestFastAPIApp(unittest.TestCase):
                     self.assertEqual(
                         ai_body["opening_partner_turn"]["partner_character"], "BERNARDO"
                     )
-                    self.assertIn(ai_body["session_id"], app.state.sessions)
+                    self.assertIsNotNone(
+                        app.state.session_store.get_session(ai_body["session_id"])
+                    )
 
 
 if __name__ == "__main__":

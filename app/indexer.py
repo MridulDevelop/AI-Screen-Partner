@@ -37,6 +37,7 @@ def _beat_metadata(scene_id: str, beat: Beat) -> dict[str, str | int]:
         "beat_number": int(beat.beat_number),
         "speaker": beat.speaker,
         "character": beat.speaker,
+        "text": beat.text,
         "objective": beat.objective,
         "emotion": beat.emotion,
         "stage_direction": beat.stage_direction or "",
@@ -140,6 +141,47 @@ class SceneIndexer:
     def count(self) -> int:
         """Return total number of indexed beats in the collection."""
         return int(self.collection.count())
+
+    def get_script_beats(self, script_id: str) -> list[Beat]:
+        """Reconstruct ordered Beat models for a previously indexed `script_id`."""
+        result = self.collection.get(
+            where={"$or": [{"script_id": script_id}, {"scene_id": script_id}]},
+            include=["documents", "metadatas"],
+        )
+        documents = result.get("documents") or []
+        metadatas = result.get("metadatas") or []
+
+        beats: list[Beat] = []
+        for doc, meta in zip(documents, metadatas):
+            if meta is None:
+                continue
+            speaker = str(meta.get("character") or meta.get("speaker") or "").strip()
+            stage_direction = str(meta.get("stage_direction") or "").strip() or None
+            text = str(meta.get("text") or "").strip()
+            if not text and doc:
+                cleaned = doc
+                if stage_direction:
+                    prefix = f"[{stage_direction}] "
+                    if cleaned.startswith(prefix):
+                        cleaned = cleaned[len(prefix) :]
+                speaker_prefix = f"{speaker}: "
+                if speaker and cleaned.startswith(speaker_prefix):
+                    cleaned = cleaned[len(speaker_prefix) :]
+                text = cleaned.strip()
+
+            beats.append(
+                Beat(
+                    beat_number=int(meta["beat_number"]),
+                    speaker=speaker,
+                    text=text,
+                    objective=str(meta.get("objective") or "Respond in scene"),
+                    emotion=str(meta.get("emotion") or "neutral"),
+                    stage_direction=stage_direction,
+                )
+            )
+
+        beats.sort(key=lambda beat: beat.beat_number)
+        return beats
 
     def retrieve_past_beats(
         self,
